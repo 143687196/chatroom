@@ -87,6 +87,20 @@ void MessageHandler::handle_login(std::shared_ptr<ISession> session, const Messa
 
     if (result.ok) {
         session->set_user_id(result.user_id);
+
+        // 通知所有好友：我上线了
+        auto my_friends = friend_svc_.get_friends(result.user_id);
+        for (auto& f : my_friends) {
+            auto tcp_sess = tcp_acceptor_.find_by_user(f.user_id);
+            auto ws_sess  = ws_acceptor_.find_by_user(f.user_id);
+            if (tcp_sess || ws_sess) {
+                Message notify;
+                notify.type = MsgType::SYSTEM_NOTIFY;
+                notify.content = "好友 " + result.nickname + " 上线了";
+                if (tcp_sess) tcp_sess->send_message(notify);
+                if (ws_sess)  ws_sess->send_message(notify);
+            }
+        }
     }
 
     session->send_message(resp);

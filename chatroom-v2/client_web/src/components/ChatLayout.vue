@@ -1,6 +1,7 @@
 <template>
   <div class="layout">
-    <Sidebar :user="user" :friends="friends" :groups="groups" :active="activeChat" @pick-friend="pickFriend" @pick-group="pickGroup" />
+    <Sidebar :user="user" :friends="friends" :groups="groups" :active="activeChat"
+             @pick-friend="pickFriend" @pick-group="pickGroup" />
     <div class="chat-area">
       <div class="chat-header">{{ activeChat ? activeChat.name : '请选择一个会话' }}</div>
       <div class="chat-messages" ref="msgBox">
@@ -23,7 +24,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, nextTick, watch } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { ws } from '../services/websocket.js'
 import Sidebar from './Sidebar.vue'
 import MessageBubble from './MessageBubble.vue'
@@ -34,16 +35,17 @@ import CreateGroupDialog from './CreateGroupDialog.vue'
 import JoinGroupDialog from './JoinGroupDialog.vue'
 
 const props = defineProps(['user'])
-const friends = ref([])
-const groups  = ref([])
-const messages= ref([])
+const friends   = ref([])
+const groups    = ref([])
+const messages  = ref([])
 const activeChat = ref(null)
-const msgBox = ref(null)
+const msgBox    = ref(null)
 
 const showAdd = ref(false); const showReq = ref(false)
 const showCGrp = ref(false); const showJGrp = ref(false)
 
-/** 滚动到底部 */
+let refreshTimer = null
+
 function scrollBottom() {
   nextTick(() => { if (msgBox.value) msgBox.value.scrollTop = msgBox.value.scrollHeight })
 }
@@ -51,90 +53,124 @@ function scrollBottom() {
 /** 收到消息 */
 ws.onMessage((msg) => {
   switch (msg.type) {
-    case 'PING':
-      // 服务端发来应用层心跳 → 立即回复 PONG
-      ws.send({ type: 'PONG' })
-      return
+    case 'PING': ws.send({ type: 'PONG' }); return
+
     case 'FRIEND_LIST_RESP': {
-      const d = JSON.parse(msg.ext || '{}'); friends.value = d.friends || []
-      // 排序：有 last_time 的在前，没有的在后
-      friends.value.sort((a,b) => (b.last_time||0) - (a.last_time||0))
+      const d = JSON.parse(msg.ext || '{}')
+      const newList = d.friends || []
+      // 合并旧的 last_time（服务端返回的列表里没有这个字段）
+      const oldMap = {}
+      friends.value.forEach(f => { oldMap[f.user_id] = f.last_time })
+      newList.forEach(f => { if (oldMap[f.user_id]) f.last_time = oldMap[f.user_id] })
+      friends.value = [...newList].sort((a,b) => (b.last_time||0) - (a.last_time||0))
       if (!activeChat.value && friends.value.length) pickFriend(friends.value[0])
       break
     }
+
     case 'GROUP_LIST': {
-      const d = JSON.parse(msg.ext || '{}'); groups.value = d.groups || []
+      groups.value = (JSON.parse(msg.ext || '{}')).groups || []
       break
     }
+
     case 'CHAT_PRIVATE':
-    case 'CHAT_GROUP':
-      messages.value.push({
-        type: 'chat', sender_id: msg.sid || 0, sender_name: msg.sname || '匿名',
-        content: msg.content, time: new Date().toLocaleTimeString()
-      })
-      // 更新 last_time 用于排序
-      const fid = msg.sid
-      const f = msg.type === 'CHAT_PRIVATE' ? friends.value.find(x => x.user_id === fid || x.user_id === msg.rid)
-                : groups.value.find(x => x.id === msg.gid)
-      if (f) { f.last_time = Date.now(); friends.value.sort((a,b)=>(b.last_time||0)-(a.last_time||0)) }
-      scrollBottom()
-      break
-    case 'SYSTEM_NOTIFY':
-      messages.value.push({ type: 'system', content: msg.content || msg.ext || '' })
-      scrollBottom()
-      // 群组变动通知 → 刷新群列表
-      if ((msg.content||'').includes('群组') || (msg.content||'').includes('加入') || (msg.content||'').includes('创建')) {
-        ws.send({ type: 'GROUP_LIST', req_id: ws.nextRid() })
+    case 'CHAT_GROUP': {
+      const isGroup = msg.type === 'CHAT_GROUP'
+      const senderId = msg.sid || 0
+      const senderName = msg.sname || '匿名'
+      const content = msg.content
+      const time = new Date().toLocaleTimeString()
+      const chatId = isGroup ? msg.gid : (senderId === props.user.id ? msg.rid : senderId)
+      const chatType = isGroup ? 'group' : 'friend'
+
+      // 更新对应会话的 last_time
+      if (isGroup) {
+        const g = groups.value.find(x => x.id === chatId)
+        if (g) g.last_time = Date.now()
+        groups.value = [...groups.value].sort((a,b) => (b.last_time||0) - (a.last_time||0))
+      } else {
+        const f = friends.value.find(x => x.user_id === chatId)
+        if (f) f.last_time = Date.now()
+        friends.value = [...friends.value].sort((a,b) => (b.last_time||0) - (a.last_time||0))
+      }
+
+      // 只显示当前会话的消息
+      if (activeChat.value && activeChat.value.type === chatType && activeChat.value.id === chatId) {
+        messages.value.push({ type: 'chat', sender_id: senderId, sender_name: senderName, content, time })
+        scrollBottom()
       }
       break
+    }
+
+    case 'SYSTEM_NOTIFY': {
+      const txt = msg.content || msg.ext || ''
+      messages.value.push({ type: 'system', content: txt })
+      scrollBottom()
+      // 群组/好友变动 → 刷新列表
+      if (txt.includes('群组') || txt.includes('加入') || txt.includes('创建') ||
+          txt.includes('好友') || txt.includes('请求')) {
+        ws.send({ type: 'GROUP_LIST', req_id: ws.nextRid() })
+        ws.send({ type: 'FRIEND_LIST', req_id: ws.nextRid() })
+      }
+      break
+    }
+
     case 'HISTORY_RESP':
-      // 历史消息响应 → 填充到 messages（反转后）
       if (msg.ext) {
         try {
           const data = JSON.parse(msg.ext)
-          const msgs = data.messages || []
-          messages.value = msgs.map(m => ({
-            type: 'chat', sender_id: m.sender_id || 0,
-            sender_name: m.sender_name || '', content: m.content,
-            time: m.time || ''
+          messages.value = (data.messages || []).map(m => ({
+            type: 'chat', sender_id: m.sender_id||0, sender_name: m.sender_name||'', content: m.content, time: m.time||''
           }))
           scrollBottom()
         } catch(e) {}
       }
       break
-    case 'FRIEND_PENDING_RESP':
-    case 'FRIEND_LIST_RESP': break
-    case 'ONLINE_USERS_RESP': break
   }
 })
 
 onMounted(() => {
   ws.send({ type: 'FRIEND_LIST', req_id: ws.nextRid() })
   ws.send({ type: 'GROUP_LIST', req_id: ws.nextRid() })
+  // 每 4 秒刷新好友列表（实时更新在线状态）
+  refreshTimer = setInterval(() => {
+    ws.send({ type: 'FRIEND_LIST', req_id: ws.nextRid() })
+    ws.send({ type: 'GROUP_LIST', req_id: ws.nextRid() })
+  }, 4000)
 })
 
-// 切换会话时请求历史记录
+onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
+
 function pickFriend(f) {
   activeChat.value = { type: 'friend', id: f.user_id, name: f.nickname }
   messages.value = []
   ws.send({ type: 'HISTORY_REQ', ext: JSON.stringify({ target_id: f.user_id, is_group: false, limit: 30 }), req_id: ws.nextRid() })
 }
+
 function pickGroup(g) {
   activeChat.value = { type: 'group', id: g.id, name: g.name }
   messages.value = []
   ws.send({ type: 'HISTORY_REQ', ext: JSON.stringify({ target_id: g.id, is_group: true, limit: 30 }), req_id: ws.nextRid() })
 }
 
-
 function sendMsg(content) {
   if (!activeChat.value) return
   const t = activeChat.value.type
-  const msg = { type: t==='friend'?'CHAT_PRIVATE':'CHAT_GROUP', content }
-  if (t === 'friend') msg.rid = activeChat.value.id    // receiver_id
-  else msg.gid = activeChat.value.id                    // group_id
-  ws.send(msg)
-  messages.value.push({ type: 'chat', sender_id: props.user.id, sender_name: props.user.nickname, content,
-                        time: new Date().toLocaleTimeString() })
+  const m = { type: t==='friend'?'CHAT_PRIVATE':'CHAT_GROUP', content }
+  if (t === 'friend') m.rid = activeChat.value.id
+  else m.gid = activeChat.value.id
+  ws.send(m)
+  const now = new Date().toLocaleTimeString()
+  messages.value.push({ type: 'chat', sender_id: props.user.id, sender_name: props.user.nickname, content, time: now })
+  // 更新 last_time + 排序
+  if (t === 'friend') {
+    const f = friends.value.find(x => x.user_id === activeChat.value.id)
+    if (f) f.last_time = Date.now()
+    friends.value = [...friends.value].sort((a,b) => (b.last_time||0) - (a.last_time||0))
+  } else {
+    const g = groups.value.find(x => x.id === activeChat.value.id)
+    if (g) g.last_time = Date.now()
+    groups.value = [...groups.value].sort((a,b) => (b.last_time||0) - (a.last_time||0))
+  }
   scrollBottom()
 }
 </script>
